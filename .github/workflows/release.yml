@@ -1,0 +1,221 @@
+# Neo's releases, on two channels.
+#
+#   stable   A tag `vX.Y.Z` that matches the workspace version is pushed:
+#            a release of that version, marked as GitHub's latest.
+#   nightly  Every night that main has changed (and when run by hand): the
+#            pre-release tagged `nightly`, replaced by each new one.
+#
+# Each release carries every app's program, gzipped, for each platform,
+# and a manifest.toml that lists them with their SHA-256. The apps read
+# the manifest of the channel they follow to update themselves (see
+# crates/neo-desktop/src/update.rs); `cargo xtask install --from stable`
+# installs from it.
+#
+# A pull request that touches how releases are made builds them, and
+# publishes nothing.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  schedule:
+    # 03:17 UTC, every night.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Channel to release
+        type: choice
+        options: [nightly, stable]
+        default: nightly
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - xtask/**
+      - crates/neo-desktop/src/update.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      date: ${{ steps.plan.outputs.date }}
+      publish: ${{ steps.plan.outputs.publish }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          case "$EVENT" in
+            push) channel=stable ;;
+            workflow_dispatch) channel=$INPUT_CHANNEL ;;
+            *) channel=nightly ;;
+          esac
+          publish=true
+          build=true
+          if [ "$EVENT" = pull_request ]; then
+            publish=false
+          fi
+          if [ "$channel" = stable ]; then
+            if [ "$EVENT" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::The tag $GITHUB_REF_NAME does not match the workspace version $version: tag v$version, or change the version first."
+              exit 1
+            fi
+            if [ "$EVENT" = workflow_dispatch ] && ! git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+              echo "::error::There is no tag v$version for a stable release of $version: push one."
+              exit 1
+            fi
+          fi
+          # A night with nothing new on main makes no new nightly.
+          if [ "$EVENT" = schedule ]; then
+            last=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)
+            if [ "$last" = "$GITHUB_SHA" ]; then
+              echo "The nightly is already of $GITHUB_SHA."
+              publish=false
+              build=false
+            fi
+          fi
+          {
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "publish=$publish"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "$channel $version, publish: $publish"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu still supported, so the programs run on the
+          # most Linux systems: each needs a glibc at least as new.
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+          - platform: linux-aarch64
+            os: ubuntu-22.04-arm
+          - platform: macos-aarch64
+            os: macos-14
+          - platform: windows-x86_64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      NEO_COMMIT: ${{ github.sha }}
+      NEO_BUILD_DATE: ${{ needs.plan.outputs.date }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      # Apollo's memory is SQLCipher, which takes its cryptography from
+      # OpenSSL on Linux and Windows (and from the system on macOS).
+      - name: Packages (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      # Linked in whole on Windows, so the program needs no OpenSSL of its own.
+      - name: OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install openssl:x64-windows-static-md
+          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
+          "RUSTFLAGS=-C link-arg=crypt32.lib -C link-arg=ws2_32.lib -C link-arg=advapi32.lib -C link-arg=user32.lib" >> $env:GITHUB_ENV
+
+      - name: Build and pack
+        shell: bash
+        run: cargo xtask package --channel "${{ needs.plan.outputs.channel }}" --out out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neo-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [plan, build]
+    # A nightly goes out with the platforms that built; a stable release
+    # only with all of them.
+    if: >-
+      !cancelled() && needs.plan.outputs.publish == 'true' &&
+      (needs.build.result == 'success' || (needs.plan.outputs.channel == 'nightly' && needs.build.result == 'failure'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DATE: ${{ needs.plan.outputs.date }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: neo-*
+          merge-multiple: true
+
+      # The same as `cargo xtask manifest`, without building it.
+      - name: Manifest
+        run: |
+          cd release
+          ls assets-*.toml >/dev/null
+          {
+            echo "# Neo $CHANNEL release. The apps read this to update themselves."
+            echo "channel = \"$CHANNEL\""
+            echo "version = \"$VERSION\""
+            echo "commit = \"$GITHUB_SHA\""
+            echo "date = \"$DATE\""
+            echo
+            cat assets-*.toml
+          } > manifest.toml
+          rm assets-*.toml
+          cat manifest.toml
+          sha256sum *.gz > SHA256SUMS
+
+      - name: Stable release
+        if: env.CHANNEL == 'stable'
+        run: |
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Neo $VERSION" --generate-notes
+
+      - name: Nightly release
+        if: env.CHANNEL == 'nightly'
+        run: |
+          short=${GITHUB_SHA::7}
+          day=${DATE%%T*}
+          notes="Built from $GITHUB_SHA on $day. Nightlies are built from main every night it changes, and can break.
+
+          Apps set to the nightly channel (in each app's settings, or Settings ▸ Updates) update themselves from here."
+          gh release delete nightly --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create nightly release/* --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Neo nightly $day ($short)" --notes "$notes"
