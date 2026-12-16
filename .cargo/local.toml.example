@@ -1,0 +1,9 @@
+# Copy to `.cargo/local.toml`, which git ignores, to build against a checkout
+# of github.com/neo-desk/toolkit beside this one rather than the tag Cargo.toml names.
+
+[patch."https://github.com/neo-desk/toolkit"]
+neo = { path = "../toolkit/crates/neo" }
+neo-theme = { path = "../toolkit/crates/neo-theme" }
+neo-desktop = { path = "../toolkit/crates/neo-desktop" }
+neo-term = { path = "../toolkit/crates/neo-term" }
+neo-xtask = { path = "../toolkit/crates/neo-xtask" }

@@ -1,4 +1,4 @@
-# Neo's releases, on two channels.
+# This app's releases, on two channels.
 #
 #   stable   A tag `vX.Y.Z` that matches the workspace version is pushed:
 #            a release of that version, marked as GitHub's latest.
@@ -33,7 +33,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - xtask/**
-      - crates/neo-desktop/src/update.rs
+      - Cargo.toml
 
 permissions:
   contents: read
@@ -134,21 +134,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.platform }}
-
-      # Apollo's memory is SQLCipher, which takes its cryptography from
-      # OpenSSL on Linux and Windows (and from the system on macOS).
-      - name: Packages (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-
-      # Linked in whole on Windows, so the program needs no OpenSSL of its own.
-      - name: OpenSSL (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          vcpkg install openssl:x64-windows-static-md
-          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
-          "RUSTFLAGS=-C link-arg=crypt32.lib -C link-arg=ws2_32.lib -C link-arg=advapi32.lib -C link-arg=user32.lib" >> $env:GITHUB_ENV
 
       - name: Build and pack
         shell: bash
