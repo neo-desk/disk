@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use neo::prelude::*;
-use neo::frp::{Behavior, Event, Sink};
+use neo::frp::{Behavior, Event, Listener, Sink};
 use neo::{Inputs, Key, Outputs, Proxy, Reactive, Size};
 use neo_desktop::control::Commands;
 use neo_desktop::reactive::Shared;
@@ -663,6 +663,8 @@ impl Back {
 /// What a running NeoDisk shows, for tests to look at.
 #[cfg_attr(not(test), allow(dead_code))]
 struct Running {
+    /// The network's listeners, which go when the app does.
+    _keep: Vec<Listener>,
     tab: Behavior<Tab>,
     usage: Behavior<Usage>,
     drives: Behavior<DriveTab>,
@@ -677,6 +679,8 @@ impl Reactive for NeoDisk {
     type Handle = Running;
 
     fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        // The network's listeners, kept for as long as the app runs.
+        let mut keep: Vec<Listener> = vec![];
         let shared = Shared::with(&io, self.desktop, commands(), io.ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
         let back = Back { proxy: io.started.map(Some).hold(None), sink: Sink::new() };
         // What is asked and what threads report, and the moment the app
@@ -699,7 +703,7 @@ impl Reactive for NeoDisk {
         let begun = msgs.snapshot(&usage, |m, u| u.begins(&m).map(|(target, fully)| (u.progress.clone(), target, fully))).filter_map(|b| b);
         {
             let (usage, back) = (usage.clone(), back.clone());
-            begun
+            keep.push(begun
                 .listen(move |(abandoned, _, fully)| {
                     abandoned.cancel.store(true, Ordering::Relaxed);
                     // Effects run once the transaction has committed: this
@@ -708,9 +712,9 @@ impl Reactive for NeoDisk {
                         back.spawn(move |send| job.run(send));
                     }
                 })
-                .forever();
+                );
         }
-        msgs.filter(|m| matches!(m, Msg::Cancel)).snapshot(&usage, |_, u| u.progress.clone()).listen(|p| p.cancel.store(true, Ordering::Relaxed)).forever();
+        keep.push(msgs.filter(|m| matches!(m, Msg::Cancel)).snapshot(&usage, |_, u| u.progress.clone()).listen(|p| p.cancel.store(true, Ordering::Relaxed)));
         shared.emit(&begun, "measure-started", |(_, target, _)| json!({ "path": target.to_string_lossy() }));
         let finished = msgs
             .snapshot(&usage, |m, u| match (&m, u.finishes(&m)) {
@@ -727,23 +731,23 @@ impl Reactive for NeoDisk {
         // The drives, looked for and acted on away from the window.
         {
             let (lister, back) = (self.lister.clone(), back.clone());
-            msgs.snapshot(&drives, |m, d| d.finds(&m))
+            keep.push(msgs.snapshot(&drives, |m, d| d.finds(&m))
                 .filter(|f| *f)
                 .listen(move |_| {
                     let lister = lister.clone();
                     back.spawn(move |send| send(Msg::Found(lister())));
                 })
-                .forever();
+                );
         }
         {
             let (runner, back) = (self.runner.clone(), back.clone());
-            msgs.snapshot(&drives, |m, d| d.acts(&m).and_then(Result::ok))
+            keep.push(msgs.snapshot(&drives, |m, d| d.acts(&m).and_then(Result::ok))
                 .filter_map(|p| p)
                 .listen(move |plan: Plan| {
                     let runner = runner.clone();
                     back.spawn(move |send| send(Msg::Done(runner(&plan.steps).map(|_| plan.done).map_err(|why| format!("{}: {why}", plan.failed)))));
                 })
-                .forever();
+                );
         }
         let done = msgs.snapshot(&drives, |m, d| if let Msg::Done(outcome) = m { Some((d.drive().map(|d| d.id.clone()), outcome)) } else { None }).filter_map(|d| d);
         shared.emit(&done.filter(|(_, o)| o.is_ok()), "drive-done", |(drive, o)| json!({ "drive": drive, "message": o.unwrap_or_default() }));
@@ -760,22 +764,22 @@ impl Reactive for NeoDisk {
         // Choosing a folder and showing one in Files happen outside.
         {
             let back = back.clone();
-            msgs.filter(|m| matches!(m, Msg::ChooseFolder))
+            keep.push(msgs.filter(|m| matches!(m, Msg::ChooseFolder))
                 .listen(move |_| {
                     if let Some(dir) = rfd::FileDialog::new().set_title("Measure Folder").pick_folder() {
                         back.sink.send(Msg::Chosen(dir));
                     }
                 })
-                .forever();
+                );
         }
-        msgs.filter(|m| matches!(m, Msg::Reveal))
+        keep.push(msgs.filter(|m| matches!(m, Msg::Reveal))
             .snapshot(&usage, |_, u| u.folder_path())
             .listen(|path| {
                 if let Some(path) = path {
                     let _ = neo_desktop::fs::reveal(&path);
                 }
             })
-            .forever();
+            );
 
         let look = tab.zip(&usage, |tab, u| (tab, u)).zip(&drives, |(tab, u), d| (tab, u, d)).zip(&disks, |(tab, u, d), disks| (tab, u, d, disks)).zip(&counts, |(tab, u, d, disks), counts| Look { tab, u, d, disks, counts });
         let content = look.map(|l| l.content());
@@ -787,7 +791,7 @@ impl Reactive for NeoDisk {
         out.window = WindowSettings { size: Size::new(1180.0, 740.0), min_size: Some(Size::new(820.0, 480.0)), app_id: Some("org.neo.Disk".into()), ..Default::default() };
         out.on_key = shared.on_key(|_| None);
         shared.dress(&mut out, &io, Msg::Desktop);
-        (out, Running { tab, usage, drives, disks, title, menus, shared })
+        (out, Running { _keep: keep, tab, usage, drives, disks, title, menus, shared })
     }
 }
 
