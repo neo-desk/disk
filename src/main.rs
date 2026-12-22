@@ -31,10 +31,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use neo::prelude::*;
-use neo::{Key, Proxy, Size};
+use neo::{Key, KeyEvent, Proxy, Size};
+use neo_desktop::control::{Commands, Control};
 use neo_desktop::fs::human_size;
 use neo_desktop::ui::{nav_item, notice, section, split};
 use neo_desktop::{Desktop, DesktopMsg};
+use serde_json::json;
 
 use drives::{Action, Drive, Fs};
 use scan::{Entry, Progress};
@@ -111,6 +113,8 @@ type Lister = Arc<dyn Fn() -> Result<Vec<Drive>, String> + Send + Sync>;
 
 struct NeoDisk {
     desktop: Desktop,
+    /// Its commands, and the keys, rules and hooks of the settings files.
+    control: Control<Msg>,
     tab: Tab,
     /// The drives found, once looked for.
     drives: Option<Result<Vec<Drive>, String>>,
@@ -246,6 +250,35 @@ enum Msg {
     Desktop(DesktopMsg),
 }
 
+/// What NeoDisk can be asked to do by name: from a key in its settings
+/// file, a hook, or `neo run disk.…`.
+fn commands() -> Commands<Msg> {
+    Commands::new("neo-disk", "disk")
+        .with("measure", "PATH", "Measures the disk or folder at PATH.", |a| Ok(Msg::Scan(std::path::absolute(a.path(0)?).map_err(|e| format!("disk.measure could not find the folder: {e}"))?)))
+        .add("measure.home", "Measures the home folder.", || Msg::Scan(neo_desktop::fs::home_dir()))
+        .add("measure.choose", "Asks which folder to measure, and measures it.", || Msg::ChooseFolder)
+        .add("measure.again", "Brings what is known of the disk or folder showing up to date.", || Msg::Rescan)
+        .add("measure.from-scratch", "Measures the disk or folder showing from nothing, setting aside what is known.", || Msg::RescanFully)
+        .add("measure.stop", "Stops measuring, and shows what was found so far.", || Msg::Cancel)
+        .add("up", "Goes up from the folder showing to the one it is in.", || Msg::Up)
+        .add("top", "Goes back to the top of what was measured.", || Msg::Jump(0))
+        .add("reveal", "Shows the folder showing in Files.", || Msg::Reveal)
+        .add("usage", "Shows what is using the space.", || Msg::Tab(Tab::Usage))
+        .add("drives", "Shows the drives, to mount, unmount, eject or format them.", || Msg::Tab(Tab::Drives))
+        .add("drives.find", "Looks for drives again.", || Msg::FindDrives)
+        .with("drive.pick", "ID", "Shows the drive the system calls ID, such as disk4s1 or /dev/sdb1.", |a| Ok(Msg::Pick(a.text(0)?)))
+        .add("drive.mount", "Mounts the drive showing.", || Msg::Do(Action::Mount))
+        .add("drive.unmount", "Unmounts the drive showing.", || Msg::Do(Action::Unmount))
+        .add("drive.eject", "Unmounts everything on the drive showing, so that it can be unplugged.", || Msg::Do(Action::Eject))
+        .add("drive.format", "Opens the form to format the drive showing, which asks for its name to be typed before anything is erased.", || Msg::AskFormat)
+        .add("drive.format.cancel", "Puts the form to format a drive away.", || Msg::FormCancel)
+        .event("measure-started", "path", "Measuring a disk or folder began.")
+        .event("measured", "path, size, files, how", "Measuring a disk or folder finished, or was stopped; how is measured, updated or stopped.")
+        .event("drive-done", "drive, message", "A drive was mounted, unmounted, ejected or formatted.")
+        .event("drive-failed", "drive, message", "Mounting, unmounting, ejecting or formatting a drive went wrong.")
+        .desktop(Msg::Desktop)
+}
+
 /// How many rows the list shows; a folder with more says how many more.
 const ROWS: usize = 200;
 
@@ -264,6 +297,7 @@ impl NeoDisk {
     fn new() -> Self {
         Self {
             desktop: Desktop::load(),
+            control: Control::new(commands()),
             tab: Tab::Usage,
             drives: None,
             listing: false,
@@ -340,6 +374,7 @@ impl NeoDisk {
             self.show(vec![]);
         }
         self.target = Some(target.clone());
+        self.control.emit("measure-started", json!({ "path": target.to_string_lossy() }));
         let job = Job { no: self.scan_no, target, index: self.index.clone(), cache: self.cache.clone(), progress: self.progress.clone(), fully };
         match self.proxy.clone() {
             Some(proxy) => {
@@ -682,11 +717,16 @@ impl App for NeoDisk {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
+        self.control.start(proxy.clone());
         self.proxy = Some(proxy);
         // A folder given on the command line was waiting for this.
         if let Some(target) = self.target.clone().filter(|_| self.tree.is_none()) {
             self.start(target, false);
         }
+    }
+
+    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
+        self.control.on_key(k, None)
     }
 
     fn subscriptions(&self) -> Vec<Subscription<Msg>> {
@@ -736,6 +776,11 @@ impl App for NeoDisk {
                 }
             }
             Msg::Done(outcome) => {
+                let drive = self.drive().map(|d| d.id.clone());
+                match &outcome {
+                    Ok(said) => self.control.emit("drive-done", json!({ "drive": drive, "message": said })),
+                    Err(why) => self.control.emit("drive-failed", json!({ "drive": drive, "message": why })),
+                }
                 self.busy = None;
                 self.outcome = Some(outcome);
                 self.disks = disks();
@@ -784,6 +829,15 @@ impl App for NeoDisk {
                         self.stopped = self.progress.cancel.load(Ordering::Relaxed);
                         self.running = false;
                         self.took = Some(self.started.elapsed());
+                        let said = if self.stopped {
+                            "stopped"
+                        } else if matches!(how, How::Updated(_)) {
+                            "updated"
+                        } else {
+                            "measured"
+                        };
+                        let path = self.target.as_deref().map(|t| t.to_string_lossy().into_owned());
+                        self.control.emit("measured", json!({ "path": path, "size": tree.size, "files": tree.files, "how": said }));
                     }
                     self.how = how;
                     // Stay in the folder showing, as far down as it still goes.
@@ -838,6 +892,7 @@ impl App for NeoDisk {
             Msg::Cancel => self.progress.cancel.store(true, Ordering::Relaxed),
             Msg::Poll => {
                 self.desktop.poll();
+                self.control.poll();
             }
             Msg::Desktop(m) => {
                 self.desktop.update(m);
@@ -1011,6 +1066,19 @@ mod tests {
     use neo::testing::Harness;
 
     const GB: u64 = 1_000_000_000;
+
+    #[test]
+    fn every_command_is_a_message() {
+        use neo_desktop::control::Invocation;
+        let commands = commands();
+        for info in commands.commands().filter(|i| i.args.is_empty()) {
+            assert!(commands.resolve(&Invocation::new(&info.name)).is_ok(), "{} runs", info.name);
+        }
+        let run = |name: &str, arg: &str| commands.resolve(&Invocation { name: name.into(), args: vec![arg.into()] });
+        assert!(matches!(run("disk.measure", "Downloads"), Ok(Msg::Scan(p)) if p.is_absolute() && p.ends_with("Downloads")), "made whole from where NeoDisk is");
+        assert!(matches!(run("disk.drive.pick", "disk4s1"), Ok(Msg::Pick(id)) if id == "disk4s1"));
+        assert!(commands.resolve(&Invocation::new("disk.measure")).is_err(), "a path is needed");
+    }
 
     #[test]
     fn disks_are_the_ones_a_person_would_name() {

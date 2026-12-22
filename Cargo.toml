@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 neo.workspace = true
 neo-desktop.workspace = true
+serde_json = "1.0.151"
 sysinfo = { version = "0.37", default-features = false, features = ["disk"] }
 rfd = "0.17.2"
 rayon = "1.10"
@@ -26,13 +27,14 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neo-desk/disk"
 
-# What every Neo app shares, at a tagged version of github.com/neo-desk/toolkit.
+# What every Neo app shares, at a revision of github.com/neo-desk/toolkit (a tag
+# once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", tag = "v0.1.0" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", tag = "v0.1.0" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", tag = "v0.1.0" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", tag = "v0.1.0" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", tag = "v0.1.0" }
-armature-render = { git = "https://github.com/mcdearman/armature", rev = "1ccfbad33ccd34f396e942d13b3d77cd4ee696b1" }
-armature = { git = "https://github.com/mcdearman/armature", rev = "1ccfbad33ccd34f396e942d13b3d77cd4ee696b1" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "e9307e02c05a243470353e17fa2108e6223839dd" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "e9307e02c05a243470353e17fa2108e6223839dd" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "e9307e02c05a243470353e17fa2108e6223839dd" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "e9307e02c05a243470353e17fa2108e6223839dd" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "e9307e02c05a243470353e17fa2108e6223839dd" }
+armature-render = { git = "https://github.com/mcdearman/armature", rev = "f11a2322c8bdaea1809ee4f82250800963706045" }
+armature = { git = "https://github.com/mcdearman/armature", rev = "f11a2322c8bdaea1809ee4f82250800963706045" }
