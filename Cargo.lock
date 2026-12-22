@@ -107,9 +107,10 @@ dependencies = [
 [[package]]
 name = "armature"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
+source = "git+https://github.com/mcdearman/armature?rev=c193346cdc9c9d09876d70d1d74e4e552c59282d#c193346cdc9c9d09876d70d1d74e4e552c59282d"
 dependencies = [
  "arboard",
+ "armature-frp",
  "armature-render",
  "cc",
  "muda",
@@ -123,9 +124,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "armature-frp"
+version = "0.1.0"
+source = "git+https://github.com/mcdearman/armature?rev=c193346cdc9c9d09876d70d1d74e4e552c59282d#c193346cdc9c9d09876d70d1d74e4e552c59282d"
+
+[[package]]
 name = "armature-render"
 version = "0.1.0"
-source = "git+https://github.com/mcdearman/armature?rev=f11a2322c8bdaea1809ee4f82250800963706045#f11a2322c8bdaea1809ee4f82250800963706045"
+source = "git+https://github.com/mcdearman/armature?rev=c193346cdc9c9d09876d70d1d74e4e552c59282d#c193346cdc9c9d09876d70d1d74e4e552c59282d"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -851,7 +857,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -926,7 +932,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -1277,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "neo"
 version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=e9307e02c05a243470353e17fa2108e6223839dd#e9307e02c05a243470353e17fa2108e6223839dd"
+source = "git+https://github.com/neo-desk/toolkit?rev=273bcfac4781ad203825a1bd80a61af9ddf5a647#273bcfac4781ad203825a1bd80a61af9ddf5a647"
 dependencies = [
  "armature",
  "armature-render",
@@ -1287,7 +1293,7 @@ dependencies = [
 [[package]]
 name = "neo-desktop"
 version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=e9307e02c05a243470353e17fa2108e6223839dd#e9307e02c05a243470353e17fa2108e6223839dd"
+source = "git+https://github.com/neo-desk/toolkit?rev=273bcfac4781ad203825a1bd80a61af9ddf5a647#273bcfac4781ad203825a1bd80a61af9ddf5a647"
 dependencies = [
  "chrono",
  "flate2",
@@ -1315,7 +1321,7 @@ dependencies = [
 [[package]]
 name = "neo-theme"
 version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=e9307e02c05a243470353e17fa2108e6223839dd#e9307e02c05a243470353e17fa2108e6223839dd"
+source = "git+https://github.com/neo-desk/toolkit?rev=273bcfac4781ad203825a1bd80a61af9ddf5a647#273bcfac4781ad203825a1bd80a61af9ddf5a647"
 dependencies = [
  "armature-render",
 ]
@@ -1323,7 +1329,7 @@ dependencies = [
 [[package]]
 name = "neo-xtask"
 version = "0.1.0"
-source = "git+https://github.com/neo-desk/toolkit?rev=e9307e02c05a243470353e17fa2108e6223839dd#e9307e02c05a243470353e17fa2108e6223839dd"
+source = "git+https://github.com/neo-desk/toolkit?rev=273bcfac4781ad203825a1bd80a61af9ddf5a647#273bcfac4781ad203825a1bd80a61af9ddf5a647"
 dependencies = [
  "armature-render",
  "flate2",
