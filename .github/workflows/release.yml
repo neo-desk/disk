@@ -117,7 +117,7 @@ jobs:
           - platform: linux-aarch64
             os: ubuntu-22.04-arm
           - platform: macos-aarch64
-            os: macos-14
+            os: macos-15
           - platform: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
