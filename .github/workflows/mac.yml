@@ -1,0 +1,137 @@
+# The Mac build of each release, added to it once one of GitHub's Macs is
+# free. GitHub's Apple silicon machines are often all taken, so the release
+# workflow publishes without waiting for one (Linux and Windows first), and
+# this puts the app's program in the newest stable release and
+# the nightly when they lack it: after every release run, and every hour
+# until they have it. A run that finds no free Mac is dropped by GitHub, and
+# the next one tries again.
+#
+# Apps and the Installer read a release with no Mac program yet as nothing
+# new for a Mac, and offer it once it is there.
+
+name: Mac build
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+  # A pull request that changes this builds the Mac program, and adds it to
+  # no release.
+  pull_request:
+    paths:
+      - .github/workflows/mac.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  find:
+    name: Find releases with no Mac build
+    runs-on: ubuntu-latest
+    outputs:
+      todo: ${{ steps.find.outputs.todo }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          : > todo.jsonl
+          if [ "$EVENT" = pull_request ]; then
+            version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+            [ -n "$version" ] || version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+            jq -cn --arg sha "$HEAD" --arg version "$version" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)"               '{tag: "", channel: "nightly", sha: $sha, date: $date, version: $version}' > todo.jsonl
+            echo "todo=$(jq -sc . todo.jsonl)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          check() {
+            tag=$1
+            channel=$2
+            assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '[.assets[].name] | join(" ")' 2>/dev/null) || { echo "no $channel release"; return 0; }
+            case " $assets " in
+              *-macos-aarch64*) echo "$tag has its Mac build"; return 0 ;;
+            esac
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            manifest=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/manifest.toml" || true)
+            date=$(printf '%s\n' "$manifest" | sed -n 's/^date = "\(.*\)"$/\1/p' | head -n1)
+            version=$(printf '%s\n' "$manifest" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1)
+            echo "$tag ($sha) needs its Mac build"
+            jq -cn --arg tag "$tag" --arg channel "$channel" --arg sha "$sha" --arg date "$date" --arg version "$version" \
+              '{tag: $tag, channel: $channel, sha: $sha, date: $date, version: $version}' >> todo.jsonl
+          }
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -n "$latest" ]; then check "$latest" stable; fi
+          check nightly nightly
+          echo "todo=$(jq -sc . todo.jsonl)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (macos-aarch64, ${{ matrix.release.tag || 'pull request' }})
+    needs: find
+    if: needs.find.outputs.todo != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.find.outputs.todo) }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ matrix.release.tag }}
+      NEO_COMMIT: ${{ matrix.release.sha }}
+      NEO_BUILD_DATE: ${{ matrix.release.date }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.release.sha }}
+
+      - name: Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-aarch64
+
+      - name: Build
+        run: cargo xtask package --channel "${{ matrix.release.channel }}" --out out
+
+      - name: Add to the release
+        if: matrix.release.tag != ''
+        working-directory: out
+        run: |
+          # Only if the release is still the one this was built for: a
+          # nightly can have been replaced meanwhile.
+          now=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [ "$now" != "$NEO_COMMIT" ]; then
+            echo "$TAG is no longer at $NEO_COMMIT; the next run builds the one it is at."
+            exit 0
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern manifest.toml --clobber
+          if grep -q '^platform = "macos-aarch64"' manifest.toml; then
+            echo "$TAG got its Mac program meanwhile."
+            exit 0
+          fi
+          # The Mac program's entry, at the end of what the apps read.
+          { echo; cat assets-macos-aarch64.toml; } >> manifest.toml
+          rm assets-*.toml
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --clobber
+          files=$(ls | grep -e '-macos-aarch64' | grep -v '\.toml$')
+          { grep -v -e '-macos-aarch64' SHA256SUMS || true; shasum -a 256 $files; } > SHA256SUMS.new
+          mv SHA256SUMS.new SHA256SUMS
+          cat SHA256SUMS
+          # The programs first, so that what the release lists is always there.
+          gh release upload "$TAG" $files --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" manifest.toml SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          echo "added the Mac build to $TAG"

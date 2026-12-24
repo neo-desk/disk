@@ -15,6 +15,10 @@
 #
 # A pull request that touches how releases are made builds them, and
 # publishes nothing.
+#
+# The Mac program is not built here: GitHub's Apple silicon machines are
+# often all taken, and a release waits for none. `mac.yml` adds it to the
+# release once one is free, and until then apps on a Mac stay as they are.
 
 name: Release
 
@@ -129,8 +133,6 @@ jobs:
             os: ubuntu-22.04
           - platform: linux-aarch64
             os: ubuntu-22.04-arm
-          - platform: macos-aarch64
-            os: macos-latest
           - platform: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
