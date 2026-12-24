@@ -1,7 +1,9 @@
 # This app's releases, on two channels.
 #
-#   stable   A tag `vX.Y.Z` that matches the workspace version is pushed:
-#            a release of that version, marked as GitHub's latest.
+#   stable   The version in Cargo.toml changes on the default branch, or
+#            the workflow is run by hand for stable: the workflow makes
+#            the tag `vX.Y.Z` for that version and releases it, marked as
+#            GitHub's latest. Pushing the tag by hand does the same.
 #   nightly  Every night that main has changed (and when run by hand): the
 #            pre-release tagged `nightly`, replaced by each new one.
 #
@@ -19,6 +21,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # A new version on the default branch is released, with a tag the
+    # workflow makes; a version that already has its tag is left alone.
+    branches: [main, claude/keen-dijkstra-7rxqc3]
+    paths: [Cargo.toml]
   schedule:
     # 03:17 UTC, every night.
     - cron: "17 3 * * *"
@@ -75,12 +81,19 @@ jobs:
             publish=false
           fi
           if [ "$channel" = stable ]; then
-            if [ "$EVENT" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            if [ "$EVENT" = push ] && [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "::error::The tag $GITHUB_REF_NAME does not match the workspace version $version: tag v$version, or change the version first."
               exit 1
             fi
-            if [ "$EVENT" = workflow_dispatch ] && ! git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
-              echo "::error::There is no tag v$version for a stable release of $version: push one."
+            # A push to the branch releases only a version not released yet.
+            if [ "$EVENT" = push ] && [ "$GITHUB_REF_TYPE" = branch ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "$version is already released."
+              publish=false
+              build=false
+            fi
+            # Run by hand, a version released already is not released again.
+            if [ "$EVENT" = workflow_dispatch ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "::error::$version is already released: change the version in Cargo.toml first."
               exit 1
             fi
           fi
@@ -190,8 +203,9 @@ jobs:
       - name: Stable release
         if: env.CHANNEL == 'stable'
         run: |
-          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
-            --title "Neo $VERSION" --generate-notes
+          # Makes the tag at this commit unless it was pushed already.
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "${GITHUB_REPOSITORY#*/} $VERSION" --generate-notes
 
       - name: Nightly release
         if: env.CHANNEL == 'nightly'
