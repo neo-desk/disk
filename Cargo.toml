@@ -11,11 +11,8 @@ neo.workspace = true
 neo-desktop.workspace = true
 serde_json = "1.0.151"
 sysinfo = { version = "0.37", default-features = false, features = ["disk"] }
+neo-index.workspace = true
 rfd = "0.17.2"
-rayon = "1.10"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 
 [workspace]
 resolver = "3"
@@ -31,10 +28,11 @@ repository = "https://github.com/neo-desk/disk"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "732887598df1815bde5330ab9feac4ed6a2010a1" }
-armature-render = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
-armature = { git = "https://github.com/mcdearman/armature", rev = "c193346cdc9c9d09876d70d1d74e4e552c59282d" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+neo-index = { git = "https://github.com/neo-desk/toolkit", rev = "95889b144ed4d70f99a306901b117681be7c658a" }
+armature-render = { git = "https://github.com/mcdearman/armature", rev = "cc80a9312b07987769dd04c2e63617902f33be00" }
+armature = { git = "https://github.com/mcdearman/armature", rev = "cc80a9312b07987769dd04c2e63617902f33be00" }
