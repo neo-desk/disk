@@ -1,0 +1,41 @@
+# Runs the tests on Windows, and draws the app there. Only on this branch,
+# which is never merged.
+name: Windows check
+on:
+  push:
+    branches: [claude/windows-check]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ffmpeg
+        shell: bash
+        run: choco install ffmpeg -y --no-progress || true
+      - name: Tests
+        shell: bash
+        run: cargo test --workspace --no-fail-fast 2>&1 | tee tests.log; exit ${PIPESTATUS[0]}
+      - name: Pictures
+        if: always()
+        shell: bash
+        run: |
+          grep -q -- '--snapshot' src/main.rs 2>/dev/null || exit 0
+          cargo run -- --snapshot shots
+          # Small enough to be read back out of the log.
+          for f in shots/*.png; do echo "@@PNG $(basename $f)"; base64 -w 0 "$f"; echo; echo "@@END"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: |
+            tests.log
+            shots
+          retention-days: 7
