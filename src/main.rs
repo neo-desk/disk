@@ -16,12 +16,10 @@
 //!     cargo run -p neo-disk -- --snapshot target/snapshots
 //!     cargo run --release -p neo-disk -- --measure ~
 
-#[cfg(target_os = "macos")]
-mod bulk;
-mod changes;
+// Release builds on Windows open no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod drives;
-mod scan;
-mod store;
 mod treemap;
 
 use std::path::{Path, PathBuf};
@@ -38,6 +36,7 @@ use neo_desktop::reactive::Shared;
 use neo_desktop::fs::human_size;
 use neo_desktop::ui::{nav_item, notice, section, split};
 use neo_desktop::{Desktop, DesktopMsg};
+use neo_index::{scan, store};
 use serde_json::json;
 
 use drives::{Action, Drive, Fs};
@@ -109,10 +108,11 @@ struct Form {
     confirm: String,
 }
 
+/// What puts a file or folder in the Trash. Tests put a recorder here.
+type Trasher = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 /// What carries out commands on drives. Tests put a recorder here.
 type Runner = Arc<dyn Fn(&[Vec<String>]) -> Result<String, String> + Send + Sync>;
 type Lister = Arc<dyn Fn() -> Result<Vec<Drive>, String> + Send + Sync>;
-
 
 /// NeoDisk, as it starts: what it shows, and what it reaches the world
 /// through.
@@ -124,7 +124,64 @@ struct NeoDisk {
     disks: Vec<Disk>,
     runner: Runner,
     lister: Lister,
+    trasher: Trasher,
 }
+
+/// Something in the list that may be deleted: where it is, what it is
+/// called and how much it holds.
+#[derive(Clone, Debug, PartialEq)]
+struct Doomed {
+    path: PathBuf,
+    name: String,
+    size: u64,
+}
+
+/// Deleting from the list: what is asked about, whether one is going on,
+/// and how the last one went. A fold over what is asked and what came of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Deleting {
+    /// What is about to be deleted, once it is said to be.
+    asked: Option<Doomed>,
+    /// A deletion is going on.
+    busy: bool,
+    outcome: Option<Result<String, String>>,
+}
+
+impl Deleting {
+    /// What goes in the Trash when `m` is said.
+    fn goes(&self, m: &Msg) -> Option<Doomed> {
+        if matches!(m, Msg::Delete) && !self.busy { self.asked.clone() } else { None }
+    }
+
+    /// After `m`, with `u` what is showing as it is said.
+    fn step(&self, m: &Msg, u: &Usage) -> Deleting {
+        let mut d = self.clone();
+        match m {
+            Msg::AskDelete(i) if !d.busy => {
+                if let Some(doomed) = u.doomed(*i) {
+                    d.asked = Some(doomed);
+                    d.outcome = None;
+                }
+            }
+            // Another folder showing, or another tab, is not where it was asked.
+            Msg::KeepIt | Msg::Enter(_) | Msg::Up | Msg::Jump(_) | Msg::Scan(_) | Msg::Chosen(_) | Msg::Tab(_) => d.asked = None,
+            Msg::Delete => {
+                if d.asked.take().is_some() {
+                    d.busy = true;
+                }
+            }
+            Msg::Deleted(how) => {
+                d.busy = false;
+                d.outcome = Some(how.clone());
+            }
+            _ => {}
+        }
+        d
+    }
+}
+
+/// What the system calls the place deleted things go.
+const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 /// What is known of the disk or folder being measured: a fold over what
 /// is asked and what the measuring reports.
@@ -204,6 +261,13 @@ enum Msg {
     Jump(usize),
     /// Show the folder on screen in Files.
     Reveal,
+    /// Ask whether to delete the thing at this place in the list.
+    AskDelete(usize),
+    /// Delete what was asked about.
+    Delete,
+    /// Leave what was asked about where it is.
+    KeepIt,
+    Deleted(Result<String, String>),
     Rescan,
     Cancel,
     Tab(Tab),
@@ -306,6 +370,7 @@ fn commands() -> Commands<Msg> {
         .add("drive.eject", "Unmounts everything on the drive showing, so that it can be unplugged.", || Msg::Do(Action::Eject))
         .add("drive.format", "Opens the form to format the drive showing, which asks for its name to be typed before anything is erased.", || Msg::AskFormat)
         .add("drive.format.cancel", "Puts the form to format a drive away.", || Msg::FormCancel)
+        .event("deleted", "ok, message", "Something in the list was moved to the Trash or the Recycle Bin, or could not be.")
         .event("measure-started", "path", "Measuring a disk or folder began.")
         .event("measured", "path, size, files, how", "Measuring a disk or folder finished, or was stopped; how is measured, updated or stopped.")
         .event("drive-done", "drive, message", "A drive was mounted, unmounted, ejected or formatted.")
@@ -338,6 +403,7 @@ impl NeoDisk {
             // Nothing a test does may reach a real drive.
             runner: if cfg!(test) { Arc::new(|steps| panic!("a test tried to run {steps:?}")) } else { Arc::new(drives::run) },
             lister: Arc::new(drives::list),
+            trasher: Arc::new(|path| neo_desktop::fs::move_to_trash(path).map(drop).map_err(|e| e.to_string())),
         }
     }
 }
@@ -378,6 +444,13 @@ impl Usage {
         Some(path)
     }
 
+    /// The thing at place `i` in the folder showing, if it can be deleted:
+    /// not a group of small things, which is many things.
+    fn doomed(&self, i: usize) -> Option<Doomed> {
+        let c = self.current()?.children.get(i).filter(|c| !c.group)?;
+        Some(Doomed { path: self.folder_path()?.join(&c.name), name: c.name.clone(), size: c.size })
+    }
+
     fn show(&mut self, path: Vec<usize>) {
         self.path = path;
         self.map = Rc::new(self.current().map(treemap::items).unwrap_or_default());
@@ -401,6 +474,10 @@ impl Usage {
         match m {
             Msg::Scan(target) | Msg::Chosen(target) => Some((target.clone(), false)),
             Msg::Rescan | Msg::RescanFully if !self.running => self.target.clone().map(|t| (t, matches!(m, Msg::RescanFully))),
+            // Measured again once something has gone, which with what is
+            // kept of the last time is quick; and begun afresh if it was
+            // going on, as it may have counted what is no longer there.
+            Msg::Deleted(Ok(_)) => self.target.clone().map(|t| (t, false)),
             Msg::Started if self.tree.is_none() => self.target.clone().map(|t| (t, false)),
             _ => None,
         }
@@ -625,7 +702,8 @@ impl DriveTab {
                     form.confirm = typed.clone();
                 }
             }
-            Msg::FormCancel => t.form = None,
+            // The tab again, while in it, leaves what was being set for a drive.
+            Msg::FormCancel | Msg::Tab(Tab::Drives) => t.form = None,
             _ => {}
         }
         t
@@ -668,6 +746,7 @@ struct Running {
     tab: Behavior<Tab>,
     usage: Behavior<Usage>,
     drives: Behavior<DriveTab>,
+    deleting: Behavior<Deleting>,
     disks: Behavior<Vec<Disk>>,
     title: Behavior<String>,
     menus: Behavior<Vec<Menu<Msg>>>,
@@ -695,8 +774,12 @@ impl Reactive for NeoDisk {
                 _ => None,
             })
             .hold(self.tab);
+        // The tab one is in, chosen again, goes back to its top: out of the
+        // folders gone into.
+        let msgs = msgs.snapshot(&tab, |m, tab| if matches!(m, Msg::Tab(Tab::Usage)) && tab == Tab::Usage { Msg::Jump(0) } else { m });
         let usage = msgs.fold(self.usage, |u, m| u.step(&m));
         let drives = msgs.fold(self.drives, |d, m| d.step(&m));
+        let deleting = msgs.snapshot(&usage, |m, u| (m, u)).fold(Deleting::default(), |d, (m, u)| d.step(&m, &u));
 
         // Measuring, on a thread of its own: the scan that was going is
         // told to stop, and the new one reports back as `Scanned`.
@@ -753,10 +836,26 @@ impl Reactive for NeoDisk {
         shared.emit(&done.filter(|(_, o)| o.is_ok()), "drive-done", |(drive, o)| json!({ "drive": drive, "message": o.unwrap_or_default() }));
         shared.emit(&done.filter(|(_, o)| o.is_err()), "drive-failed", |(drive, o)| json!({ "drive": drive, "message": o.err().unwrap_or_default() }));
 
+        // To the Recycle Bin or the Trash, from which it can be had back.
+        {
+            let (trasher, back) = (self.trasher.clone(), back.clone());
+            keep.push(msgs.snapshot(&deleting, |m, d| d.goes(&m)).filter_map(|d| d).listen(move |Doomed { path, name, size }| {
+                let trasher = trasher.clone();
+                back.spawn(move |send| {
+                    send(Msg::Deleted(match trasher(&path) {
+                        Ok(()) => Ok(format!("Moved {name} ({}) to the {TRASH}.", human_size(size))),
+                        Err(e) => Err(format!("{name} was not deleted: {e}")),
+                    }))
+                });
+            }));
+        }
+        let deleted = msgs.filter_map(|m| if let Msg::Deleted(how) = m { Some(how) } else { None });
+        shared.emit(&deleted, "deleted", |how| json!({ "ok": how.is_ok(), "message": how.unwrap_or_else(|why| why) }));
+
         // The disks are read again when a drive has changed and when a scan
         // has finished, as either may have changed them.
         let disks = msgs
-            .snapshot(&usage, |m, u| matches!(m, Msg::Done(_)) || matches!(&m, Msg::Scanned(no, ..) if *no == u.scan_no))
+            .snapshot(&usage, |m, u| matches!(m, Msg::Done(_) | Msg::Deleted(Ok(_))) || matches!(&m, Msg::Scanned(no, ..) if *no == u.scan_no))
             .filter(|changed| *changed)
             .map(|_| disks())
             .hold(self.disks);
@@ -781,7 +880,7 @@ impl Reactive for NeoDisk {
             })
             );
 
-        let look = tab.zip(&usage, |tab, u| (tab, u)).zip(&drives, |(tab, u), d| (tab, u, d)).zip(&disks, |(tab, u, d), disks| (tab, u, d, disks)).zip(&counts, |(tab, u, d, disks), counts| Look { tab, u, d, disks, counts });
+        let look = tab.zip(&usage, |tab, u| (tab, u)).zip(&drives, |(tab, u), d| (tab, u, d)).zip(&disks, |(tab, u, d), disks| (tab, u, d, disks)).zip(&counts.zip(&deleting, |c, x| (c, x)), |(tab, u, d, disks), (counts, deleting)| Look { tab, u, d, disks, counts, deleting });
         let content = look.map(|l| l.content());
         let mut out = Outputs::new(shared.with_settings(&content, "NeoDisk Settings", Msg::Desktop));
         let title = look.map(|l| l.title());
@@ -791,7 +890,7 @@ impl Reactive for NeoDisk {
         out.window = WindowSettings { size: Size::new(1180.0, 740.0), min_size: Some(Size::new(820.0, 480.0)), app_id: Some("org.neo.Disk".into()), ..Default::default() };
         out.on_key = shared.on_key(|_| None);
         shared.dress(&mut out, &io, Msg::Desktop);
-        (out, Running { _keep: keep, tab, usage, drives, disks, title, menus, shared })
+        (out, Running { _keep: keep, tab, usage, drives, deleting, disks, title, menus, shared })
     }
 }
 
@@ -803,6 +902,7 @@ struct Look {
     d: DriveTab,
     disks: Vec<Disk>,
     counts: Counts,
+    deleting: Deleting,
 }
 
 impl Look {
@@ -923,6 +1023,24 @@ impl Look {
         }
 
         let mut list = column().spacing(1.0).width(Length::Fill);
+        // Said before anything is deleted, and what became of it after.
+        if let Some(Doomed { name, size, .. }) = &self.deleting.asked {
+            let ask = column()
+                .spacing(8.0)
+                .width(Length::Fill)
+                .push(text(format!("Move {name} ({}) to the {TRASH}?", human_size(*size))).role(TextRole::Strong).width(Length::Fill))
+                .push(text(format!("It can be had back from the {TRASH} until that is emptied.")).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
+                .push(row().spacing(8.0).push(Space::fill_x()).push(button("Keep it").on_press(Msg::KeepIt)).push(Button::new(text("Delete")).kind(ButtonKind::Accent).on_press(Msg::Delete)));
+            list = list.push(container(ask).surface(Surface::Well).radius(10.0).padding(12.0).width(Length::Fill)).push(Space::new(0.0, 6.0));
+        } else if self.deleting.busy {
+            list = list.push(notice(Tone::Accent, "Deleting…")).push(Space::new(0.0, 6.0));
+        } else if let Some(how) = &self.deleting.outcome {
+            let said = match how {
+                Ok(said) => notice(Tone::Good, said.clone()),
+                Err(why) => notice(Tone::Bad, why.clone()),
+            };
+            list = list.push(said).push(Space::new(0.0, 6.0));
+        }
         for (i, c) in here.children.iter().take(ROWS).enumerate() {
             let share = if here.size > 0 { c.size as f32 / here.size as f32 } else { 0.0 };
             let glyph = if c.group {
@@ -942,7 +1060,10 @@ impl Look {
                 .push(text(size).mono().role(TextRole::Caption).tone(if c.denied { Tone::Warn } else { Tone::Muted }))
                 .push(text(format!("{:>5.1}%", share * 100.0)).mono().role(TextRole::Caption).tone(Tone::Faint));
             let opens = c.dir && !c.children.is_empty();
-            list = list.push(Button::new(column().spacing(5.0).width(Length::Fill).push(line).push(progress_bar(share).height(3.0))).kind(ButtonKind::Ghost).width(Length::Fill).padding([8.0, 7.0]).radius(6.0).on_press_maybe(opens.then_some(Msg::Enter(i))));
+            let entry = Button::new(column().spacing(5.0).width(Length::Fill).push(line).push(progress_bar(share).height(3.0))).kind(ButtonKind::Ghost).width(Length::Fill).padding([8.0, 7.0]).radius(6.0).on_press_maybe(opens.then_some(Msg::Enter(i)));
+            // Anything but a group of small things can be deleted.
+            let delete = icon_button(icons::TRASH_2, 28.0).kind(ButtonKind::Ghost).on_press_maybe((!c.group && !self.deleting.busy && self.deleting.asked.is_none()).then_some(Msg::AskDelete(i)));
+            list = list.push(row().spacing(2.0).align(Align::Center).width(Length::Fill).push(entry).push(delete));
         }
         if here.children.len() > ROWS {
             let rest: u64 = here.children[ROWS..].iter().map(|c| c.size).sum();
@@ -1243,7 +1364,6 @@ mod tests {
         assert!(found.iter().all(|d| d.total > 0 && d.used() <= d.total));
     }
 
-
     type H = neo::testing::ReactiveHarness<NeoDisk>;
 
     fn usage(h: &H) -> Usage {
@@ -1258,7 +1378,7 @@ mod tests {
     fn settle(h: &mut H) {
         for _ in 0..2000 {
             let (u, d) = (usage(h), drives(h));
-            if !u.running && !d.listing && d.busy.is_none() {
+            if !u.running && !d.listing && d.busy.is_none() && !h.app().handle().deleting.sample().busy {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1297,6 +1417,75 @@ mod tests {
         // An index that is not there does nothing.
         send(&mut h, Msg::Enter(99));
         assert!(usage(&h).path.is_empty());
+    }
+
+    #[test]
+    fn deleting_is_asked_first_and_can_be_called_off() {
+        let root = std::env::temp_dir().join(format!("neo-disk-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("big")).unwrap();
+        std::fs::write(root.join("big/data.bin"), vec![1u8; 2_000_000]).unwrap();
+        std::fs::write(root.join("note.txt"), vec![1u8; 400_000]).unwrap();
+        // A Trash of the test's own: what goes in it is gone, except what is in use.
+        let trashed: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let mut app = NeoDisk::new();
+        let bin = trashed.clone();
+        app.trasher = Arc::new(move |path| {
+            if path.ends_with("note.txt") {
+                return Err("it is in use".into());
+            }
+            bin.lock().unwrap().push(path.to_owned());
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+        });
+        let mut h = harness(app);
+        let deleting = |h: &neo::testing::ReactiveHarness<NeoDisk>| h.app().handle().deleting.sample();
+        send(&mut h, Msg::Scan(root.clone()));
+        send(&mut h, Msg::Delete);
+        assert!(trashed.lock().unwrap().is_empty() && !deleting(&h).busy, "nothing was asked about");
+        send(&mut h, Msg::AskDelete(0));
+        let doomed = deleting(&h).asked.expect("asked about");
+        assert!(doomed.path == root.join("big") && doomed.name == "big" && doomed.size >= 2_000_000, "{doomed:?}");
+        // Called off, by its button or by going elsewhere: nothing happens to it.
+        send(&mut h, Msg::KeepIt);
+        assert!(deleting(&h).asked.is_none() && root.join("big/data.bin").exists());
+        send(&mut h, Msg::AskDelete(0));
+        send(&mut h, Msg::Enter(0));
+        send(&mut h, Msg::Delete);
+        assert!(root.join("big/data.bin").exists() && trashed.lock().unwrap().is_empty());
+        send(&mut h, Msg::Up);
+        send(&mut h, Msg::AskDelete(99));
+        assert!(deleting(&h).asked.is_none(), "nothing there, nothing asked");
+        // One that goes wrong says why, and stays in the list.
+        send(&mut h, Msg::AskDelete(1));
+        send(&mut h, Msg::Delete);
+        assert_eq!(deleting(&h).outcome, Some(Err("note.txt was not deleted: it is in use".into())));
+        assert_eq!(usage(&h).current().unwrap().children.len(), 2);
+        // One that goes well is said to have, and the folder is measured again without it.
+        send(&mut h, Msg::AskDelete(0));
+        send(&mut h, Msg::Delete);
+        assert_eq!(*trashed.lock().unwrap(), [root.join("big")]);
+        assert!(deleting(&h).outcome.is_some_and(|o| o.is_ok_and(|said| said.starts_with("Moved big ("))));
+        assert_eq!(usage(&h).current().unwrap().children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["note.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tab_chosen_again_goes_back_to_its_top() {
+        let root = std::env::temp_dir().join(format!("neo-disk-top-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("big")).unwrap();
+        std::fs::write(root.join("big/data.bin"), vec![1u8; 2_000_000]).unwrap();
+        let mut h = harness(NeoDisk::new());
+        send(&mut h, Msg::Scan(root.clone()));
+        send(&mut h, Msg::Enter(0));
+        assert_eq!(usage(&h).path, [0]);
+        // From the other tab, back to the folder that was showing.
+        send(&mut h, Msg::Tab(Tab::Drives));
+        send(&mut h, Msg::Tab(Tab::Usage));
+        assert_eq!(usage(&h).path, [0]);
+        send(&mut h, Msg::Tab(Tab::Usage));
+        assert!(usage(&h).path.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1570,7 +1759,8 @@ mod tests {
         // The form shows once asked for, and changes the picture.
         let plain = h.render(1.0);
         send(&mut h, Msg::AskFormat);
-        assert!(h.render(1.0) != plain);
+        // (Windows formats its own drives: nothing is asked there.)
+        assert_eq!(h.render(1.0) != plain, !cfg!(windows));
         assert!(ran.lock().unwrap().is_empty(), "looking and asking run nothing");
     }
 
