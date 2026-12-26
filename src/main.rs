@@ -183,6 +183,20 @@ impl Deleting {
 /// What the system calls the place deleted things go.
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
+/// What a restart waits for, read after "restarts once": a mount, unmount,
+/// eject or format under way, which cut short could leave a drive damaged
+/// or half formatted, or something on its way to the Trash. Nothing when
+/// neither is. Measuring is not waited for: stopped, it is only done again.
+fn restart_hold(drives: &DriveTab, deleting: &Deleting) -> Option<String> {
+    if drives.busy.is_some() {
+        Some("the disk operation finishes".into())
+    } else if deleting.busy {
+        Some(format!("the move to the {TRASH} finishes"))
+    } else {
+        None
+    }
+}
+
 /// What is known of the disk or folder being measured: a fold over what
 /// is asked and what the measuring reports.
 #[derive(Clone)]
@@ -850,6 +864,15 @@ impl Reactive for NeoDisk {
             }));
         }
         let deleted = msgs.filter_map(|m| if let Msg::Deleted(how) = m { Some(how) } else { None });
+
+        // Restarting now would cut short what is being done to a drive, or
+        // a deletion: a restart asked for, here or from NeoToolbox, waits
+        // for it. Set once each message has committed, so it always matches
+        // what is under way.
+        {
+            let (drives, deleting) = (drives.clone(), deleting.clone());
+            keep.push(msgs.listen(move |_| neo_desktop::update::hold_restart(restart_hold(&drives.sample(), &deleting.sample()).as_deref())));
+        }
         shared.emit(&deleted, "deleted", |how| json!({ "ok": how.is_ok(), "message": how.unwrap_or_else(|why| why) }));
 
         // The disks are read again when a drive has changed and when a scan
@@ -1333,6 +1356,40 @@ mod tests {
     use neo::Point;
 
     const GB: u64 = 1_000_000_000;
+
+    #[test]
+    fn neotoolbox_can_ask_neodisk_to_restart() {
+        use neo_desktop::control::Invocation;
+        assert!(matches!(commands().resolve(&Invocation::new("disk.updates.restart")), Ok(Msg::Desktop(DesktopMsg::Restart))));
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_drive_being_worked_on_or_a_deletion() {
+        let (app, _) = showing_drives();
+        let idle = app.drives.clone();
+        let not_deleting = Deleting::default();
+        assert_eq!(restart_hold(&idle, &not_deleting), None, "nothing under way, nothing to wait for");
+        // Mounting, unmounting, ejecting and formatting are waited for.
+        for action in [Action::Mount, Action::Unmount, Action::Eject] {
+            let busy = idle.step(&Msg::Do(action.clone()));
+            assert!(busy.busy.is_some(), "{action:?} is under way");
+            assert_eq!(restart_hold(&busy, &not_deleting).as_deref(), Some("the disk operation finishes"), "{action:?}");
+            // Once it is done, well or not, restarts go ahead.
+            assert_eq!(restart_hold(&busy.step(&Msg::Done(Ok(String::new()))), &not_deleting), None);
+            assert_eq!(restart_hold(&busy.step(&Msg::Done(Err("no".into()))), &not_deleting), None);
+        }
+        #[cfg(unix)]
+        {
+            let formatting = idle.step(&Msg::AskFormat).step(&Msg::FormName("camera".into())).step(&Msg::FormConfirm("HOLIDAY".into())).step(&Msg::FormGo);
+            assert!(formatting.busy.as_deref().is_some_and(|b| b.starts_with("Formatting")), "{:?}", formatting.busy);
+            assert_eq!(restart_hold(&formatting, &not_deleting).as_deref(), Some("the disk operation finishes"));
+        }
+        // Something on its way to the Trash is waited for too.
+        let deleting = Deleting { busy: true, ..Deleting::default() };
+        assert_eq!(restart_hold(&idle, &deleting), Some(format!("the move to the {TRASH} finishes")));
+        let deleted = deleting.step(&Msg::Deleted(Ok(String::new())), &app.usage);
+        assert_eq!(restart_hold(&idle, &deleted), None);
+    }
 
     #[test]
     fn every_command_is_a_message() {
