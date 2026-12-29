@@ -23,6 +23,7 @@ mod drives;
 mod treemap;
 
 use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -31,13 +32,13 @@ use std::time::{Duration, Instant};
 use neo::prelude::*;
 use neo::frp::{Behavior, Event, Listener, Sink};
 use neo::{Inputs, Key, Outputs, Proxy, Reactive, Size};
-use neo_desktop::control::Commands;
+use neo_desktop::control::{Commands, Effect, Reply};
 use neo_desktop::reactive::Shared;
 use neo_desktop::fs::human_size;
 use neo_desktop::ui::{nav_item, notice, section, split};
 use neo_desktop::{Desktop, DesktopMsg};
 use neo_index::{scan, store};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use drives::{Action, Drive, Fs};
 use scan::{Entry, Progress};
@@ -286,6 +287,8 @@ enum Msg {
     Cancel,
     Tab(Tab),
     FindDrives,
+    /// `disk.drives.list`: look for the drives, and answer with them.
+    ListDrives(Reply),
     Found(Result<Vec<Drive>, String>),
     Pick(String),
     /// Mount, unmount or eject the drive showing.
@@ -366,30 +369,59 @@ impl Job {
 /// file, a hook, or `neo run disk.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-disk", "disk")
-        .with("measure", "PATH", "Measures the disk or folder at PATH.", |a| Ok(Msg::Scan(std::path::absolute(a.path(0)?).map_err(|e| format!("disk.measure could not find the folder: {e}"))?)))
+        .with("measure", "path: path", "Measures the disk or folder at PATH.", |a| Ok(Msg::Scan(std::path::absolute(a.path(0)?).map_err(|e| format!("disk.measure could not find the folder: {e}"))?)))
+        .effect(Effect::Read)
         .add("measure.home", "Measures the home folder.", || Msg::Scan(neo_desktop::fs::home_dir()))
+        .effect(Effect::Read)
         .add("measure.choose", "Asks which folder to measure, and measures it.", || Msg::ChooseFolder)
+        .effect(Effect::Change)
         .add("measure.again", "Brings what is known of the disk or folder showing up to date.", || Msg::Rescan)
+        .effect(Effect::Read)
         .add("measure.from-scratch", "Measures the disk or folder showing from nothing, setting aside what is known.", || Msg::RescanFully)
+        .effect(Effect::Read)
         .add("measure.stop", "Stops measuring, and shows what was found so far.", || Msg::Cancel)
+        .effect(Effect::Change)
         .add("up", "Goes up from the folder showing to the one it is in.", || Msg::Up)
+        .effect(Effect::Change)
         .add("top", "Goes back to the top of what was measured.", || Msg::Jump(0))
+        .effect(Effect::Change)
         .add("reveal", "Shows the folder showing in Files.", || Msg::Reveal)
+        .effect(Effect::Change)
         .add("usage", "Shows what is using the space.", || Msg::Tab(Tab::Usage))
+        .effect(Effect::Change)
         .add("drives", "Shows the drives, to mount, unmount, eject or format them.", || Msg::Tab(Tab::Drives))
+        .effect(Effect::Change)
         .add("drives.find", "Looks for drives again.", || Msg::FindDrives)
-        .with("drive.pick", "ID", "Shows the drive the system calls ID, such as disk4s1 or /dev/sdb1.", |a| Ok(Msg::Pick(a.text(0)?)))
+        .effect(Effect::Read)
+        .query("drives.list", "", &format!("list {DRIVE}"), "Looks for drives again, and answers with them: sizes in bytes, and where each is mounted if it is.", |_, reply| Ok(Msg::ListDrives(reply)))
+        .effect(Effect::Read)
+        .with("drive.pick", "id: text", "Shows the drive the system calls ID, such as disk4s1 or /dev/sdb1.", |a| Ok(Msg::Pick(a.text(0)?)))
+        .effect(Effect::Change)
         .add("drive.mount", "Mounts the drive showing.", || Msg::Do(Action::Mount))
+        .effect(Effect::Change)
         .add("drive.unmount", "Unmounts the drive showing.", || Msg::Do(Action::Unmount))
+        .effect(Effect::Change)
         .add("drive.eject", "Unmounts everything on the drive showing, so that it can be unplugged.", || Msg::Do(Action::Eject))
+        .effect(Effect::Change)
+        // Only opens the form, which asks for the drive's name to be typed
+        // before anything is erased; but what it is for can't be undone.
         .add("drive.format", "Opens the form to format the drive showing, which asks for its name to be typed before anything is erased.", || Msg::AskFormat)
+        .effect(Effect::Outward)
         .add("drive.format.cancel", "Puts the form to format a drive away.", || Msg::FormCancel)
-        .event("deleted", "ok, message", "Something in the list was moved to the Trash or the Recycle Bin, or could not be.")
-        .event("measure-started", "path", "Measuring a disk or folder began.")
-        .event("measured", "path, size, files, how", "Measuring a disk or folder finished, or was stopped; how is measured, updated or stopped.")
-        .event("drive-done", "drive, message", "A drive was mounted, unmounted, ejected or formatted.")
-        .event("drive-failed", "drive, message", "Mounting, unmounting, ejecting or formatting a drive went wrong.")
+        .effect(Effect::Change)
+        .event("deleted", "ok: bool, message: text", "Something in the list was moved to the Trash or the Recycle Bin, or could not be.")
+        .event("measure-started", "path: path", "Measuring a disk or folder began.")
+        .event("measured", "path?: path, size: integer, files: integer, how: measured|updated|stopped", "Measuring a disk or folder finished, or was stopped; how is measured, updated or stopped.")
+        .event("drive-done", "drive?: text, message: text", "A drive was mounted, unmounted, ejected or formatted.")
+        .event("drive-failed", "drive?: text, message: text", "Mounting, unmounting, ejecting or formatting a drive went wrong.")
         .desktop(Msg::Desktop)
+}
+
+/// A drive, as `disk.drives.list` answers.
+const DRIVE: &str = "{id: text, parent: text, name: text, size: integer, fs: text, mount?: path, external: bool, startup: bool, whole: bool}";
+
+fn drive_json(d: &Drive) -> Value {
+    json!({ "id": d.id, "parent": d.parent, "name": d.name, "size": d.size, "fs": d.fs, "mount": d.mount, "external": d.external, "startup": d.startup, "whole": d.whole })
 }
 
 /// How many rows the list shows; a folder with more says how many more.
@@ -601,7 +633,7 @@ impl DriveTab {
     fn finds(&self, m: &Msg) -> bool {
         !self.listing
             && match m {
-                Msg::FindDrives | Msg::Done(_) => true,
+                Msg::FindDrives | Msg::ListDrives(_) | Msg::Done(_) => true,
                 Msg::Tab(Tab::Drives) => self.drives.is_none(),
                 _ => false,
             }
@@ -845,6 +877,22 @@ impl Reactive for NeoDisk {
                     back.spawn(move |send| send(Msg::Done(runner(&plan.steps).map(|_| plan.done).map_err(|why| format!("{}: {why}", plan.failed)))));
                 })
                 );
+        }
+        // `disk.drives.list`, answered when the drives it looked for are found.
+        {
+            let waiting: Rc<RefCell<Vec<Reply>>> = Rc::default();
+            keep.push(msgs.listen(move |m| match m {
+                Msg::ListDrives(reply) => waiting.borrow_mut().push(reply),
+                Msg::Found(found) => {
+                    for reply in waiting.borrow_mut().drain(..) {
+                        match &found {
+                            Ok(list) => reply.send(json!(list.iter().map(drive_json).collect::<Vec<_>>())),
+                            Err(why) => reply.fail(why.clone()),
+                        }
+                    }
+                }
+                _ => {}
+            }));
         }
         let done = msgs.snapshot(&drives, |m, d| if let Msg::Done(outcome) = m { Some((d.drive().map(|d| d.id.clone()), outcome)) } else { None }).filter_map(|d| d);
         shared.emit(&done.filter(|(_, o)| o.is_ok()), "drive-done", |(drive, o)| json!({ "drive": drive, "message": o.unwrap_or_default() }));
@@ -1357,10 +1405,12 @@ mod tests {
 
     const GB: u64 = 1_000_000_000;
 
+    /// NeoToolbox's Restart button runs this: since the toolkit's restart
+    /// warning (c39638c), as the restart that goes ahead without asking.
     #[test]
     fn neotoolbox_can_ask_neodisk_to_restart() {
         use neo_desktop::control::Invocation;
-        assert!(matches!(commands().resolve(&Invocation::new("disk.updates.restart")), Ok(Msg::Desktop(DesktopMsg::Restart))));
+        assert!(matches!(commands().resolve(&Invocation::new("disk.updates.restart")), Ok(Msg::Desktop(DesktopMsg::RestartNow))));
     }
 
     #[test]
@@ -1402,6 +1452,44 @@ mod tests {
         assert!(matches!(run("disk.measure", "Downloads"), Ok(Msg::Scan(p)) if p.is_absolute() && p.ends_with("Downloads")), "made whole from where NeoDisk is");
         assert!(matches!(run("disk.drive.pick", "disk4s1"), Ok(Msg::Pick(id)) if id == "disk4s1"));
         assert!(commands.resolve(&Invocation::new("disk.measure")).is_err(), "a path is needed");
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument() {
+        use neo_desktop::control::{Effect, Invocation};
+        let commands = commands();
+        let why = commands.resolve(&Invocation { name: "disk.measure".into(), args: vec!["".into()] }).expect_err("a path can't be empty");
+        assert!(why.contains("(path) should be a path"), "{why}");
+        let why = commands.resolve(&Invocation { name: "disk.drive.pick".into(), args: vec!["sdb1".into(), "sdc1".into()] }).expect_err("one drive at a time");
+        assert!(why.contains("takes at most 1 argument"), "{why}");
+        for info in commands.commands() {
+            assert!(info.params.is_some() && info.effect.is_some(), "{} has types and says what it does", info.name);
+        }
+        assert_eq!(commands.info("disk.drives.list").and_then(|i| i.effect), Some(Effect::Read));
+        assert_eq!(commands.info("disk.drive.format").and_then(|i| i.effect), Some(Effect::Outward), "what it is for can't be undone");
+    }
+
+    #[test]
+    fn the_drives_query_looks_for_the_drives_and_answers_with_them() {
+        use neo_desktop::control::Invocation;
+        let (mut app, _) = showing_drives();
+        let list = app.drives.drives.clone().unwrap().unwrap();
+        let answer = Arc::new(Mutex::new(Ok(list.clone())));
+        let found = answer.clone();
+        app.lister = Arc::new(move || found.lock().unwrap().clone());
+        let mut h = harness(app);
+        let ask = |h: &mut neo::testing::ReactiveHarness<NeoDisk>| {
+            let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation::new("disk.drives.list"))).unwrap();
+            send(h, m);
+            answer.unwrap().wait()
+        };
+        *answer.lock().unwrap() = Ok(list[1..].to_vec());
+        let got = ask(&mut h).unwrap();
+        assert_eq!(got.as_array().map(Vec::len), Some(2), "looked for again: {got}");
+        assert_eq!((got[0]["name"].clone(), got[0]["external"].clone(), got[0]["mount"].is_string()), (json!("HOLIDAY"), json!(true), true));
+        assert_eq!(got[1].get("mount"), None, "Backup is not mounted");
+        *answer.lock().unwrap() = Err("no lsblk".into());
+        assert_eq!(ask(&mut h).unwrap_err(), "no lsblk");
     }
 
     #[test]
